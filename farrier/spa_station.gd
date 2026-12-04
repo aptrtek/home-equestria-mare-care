@@ -81,6 +81,8 @@ var _tools_clock := 0.0
 
 
 func _ready() -> void:
+	# After the spa's own tick, which resets "spa_care" for phases it doesn't know (see below).
+	process_physics_priority = 10
 	add_to_group("mare_care_spa_station")
 	Mods.on_node(SPA_PATH, _on_spa)
 
@@ -175,6 +177,11 @@ func _physics_process(delta: float) -> void:
 		var services: Array = visit.services
 		if not services.is_empty() and services[0] == SERVICE and not str(visit.phase) in PHASES and not str(visit.phase) in LEAVING:
 			_take(visit)
+		# The spa keeps G from lifting a client only while she is "in care" (spa_hands.gd reads the
+		# meta "spa_care"), and only for its own care phases. On the mat she is in care too.
+		if str(visit.phase) in PHASES and is_instance_valid(visit.actor):
+			var caring := str(visit.phase) == STAND
+			if bool(visit.actor.get_meta("spa_care", false)) != caring: visit.actor.set_meta("spa_care", caring)
 	_settle_departures()
 	_check += delta
 	if _check < CHECK_SECONDS: return
@@ -207,6 +214,7 @@ func _take(visit: Dictionary) -> void:
 func _skip(visit: Dictionary) -> void:
 	(visit.services as Array).erase(SERVICE)
 	if _owner_id == str(visit.id): _owner_id = ""
+	if is_instance_valid(visit.actor): visit.actor.set_meta("spa_care", false)
 	_spa.call("_next_station", visit)
 
 
