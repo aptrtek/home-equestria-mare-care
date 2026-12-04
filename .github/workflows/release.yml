@@ -1,0 +1,129 @@
+# Builds Mare Care into a .pck with Godot and publishes it as a GitHub release.
+# Run it from the Actions tab: "Build and release" -> "Run workflow", choose the branch to build.
+# The version comes from mod.json on that branch; the notes from .github/release-notes.md there.
+name: Build and release
+
+on:
+  workflow_dispatch:
+    inputs:
+      kind:
+        description: "experimental = pre-release, not marked latest; release = normal latest release; build-only = just build, download it from the run"
+        type: choice
+        options: [experimental, release, build-only]
+        default: experimental
+      game_tag:
+        description: "Home: Equestria tag to take the mod builder from (homedevanon/home-equestria)"
+        type: string
+        default: "0.3.3.1-maredev"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  MOD_ID: mare_care
+  MOD_NAME: "Mare Care"
+  TAG_PREFIX: "v"
+  GODOT_URL: https://github.com/godotengine/godot-builds/releases/download/4.5-stable/Godot_v4.5-stable_linux.x86_64.zip
+  GODOT_SHA256: c7316e1fd782ad276a4d985a7673b5976eaaa8d90561a2bea5289210dc53e9ba
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out the mod
+        uses: actions/checkout@v4
+        with:
+          path: mod
+
+      - name: Read mod.json
+        id: meta
+        run: |
+          version=$(jq -r .version mod/mod.json)
+          game_version=$(jq -r .game_version mod/mod.json)
+          [ -n "$version" ] && [ "$version" != null ] || { echo "::error::mod.json has no version"; exit 1; }
+          suffix=""; [ "${{ inputs.kind }}" = experimental ] && suffix="-experimental"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "game_version=$game_version" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG_PREFIX}${version}${suffix}" >> "$GITHUB_OUTPUT"
+          echo "Building $MOD_NAME $version for game $game_version, tag ${TAG_PREFIX}${version}${suffix}"
+
+      - name: Stop if that release already exists
+        if: inputs.kind != 'build-only'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh api "repos/${{ github.repository }}/git/ref/tags/${{ steps.meta.outputs.tag }}" >/dev/null 2>&1; then
+            echo "::error::Tag ${{ steps.meta.outputs.tag }} already exists. Bump the version in mod.json, or delete the old release and tag first."
+            exit 1
+          fi
+
+      - name: Fetch the game's mod builder
+        run: |
+          git init -q game
+          cd game
+          git remote add upstream https://github.com/homedevanon/home-equestria
+          git sparse-checkout set --no-cone /tools/modding/build_mod.gd /tools/build/packs.gd /world/modding/
+          git fetch -q --depth 1 --filter=blob:none upstream tag "${{ inputs.game_tag }}"
+          git checkout -q FETCH_HEAD
+
+      - name: Cache Godot
+        id: godot-cache
+        uses: actions/cache@v4
+        with:
+          path: godot
+          key: godot-4.5-stable-${{ env.GODOT_SHA256 }}
+
+      - name: Download Godot 4.5
+        if: steps.godot-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p godot
+          curl -fsSL -o godot.zip "$GODOT_URL"
+          echo "$GODOT_SHA256  godot.zip" | sha256sum -c -
+          unzip -q godot.zip -d godot
+
+      - name: Build the .pck
+        run: |
+          GODOT="$PWD/godot/Godot_v4.5-stable_linux.x86_64"; chmod +x "$GODOT"
+          P="$PWD/project"; mkdir -p "$P/tools/modding" "$P/tools/build" "$P/world/modding" "$P/mods/$MOD_ID" out
+          cp game/tools/modding/build_mod.gd "$P/tools/modding/"
+          cp game/tools/build/packs.gd "$P/tools/build/"
+          cp game/world/modding/*.gd game/world/modding/*.json "$P/world/modding/"
+          printf 'config_version=5\n\n[application]\nconfig/name="%s-build"\nconfig/version="%s"\n' "$MOD_ID" "${{ steps.meta.outputs.game_version }}" > "$P/project.godot"
+          (cd mod && tar --exclude=.git --exclude=.github -cf - .) | tar -xf - -C "$P/mods/$MOD_ID"
+          # The first editor run imports the mod's models and textures; errors about game files the
+          # mod refers to are expected here, since only the builder is present.
+          timeout 900 "$GODOT" --headless --editor --quit --path "$P" > import.log 2>&1 || true
+          "$GODOT" --headless --xr-mode off --path "$P" --script res://tools/modding/build_mod.gd -- "$MOD_ID" --out "$PWD/out/$MOD_ID.pck" 2>&1 | tee build.log
+          grep -q '^MOD_BUILT' build.log || { echo "::error::The mod did not build; see build.log"; exit 1; }
+          (cd mod && git archive --format=zip --prefix="$MOD_ID/" -o "../out/${MOD_ID}_source.zip" HEAD -- . ':!.github')
+          (cd out && sha256sum * | tee SHA256SUMS.txt)
+
+      - name: Keep the build with this run
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.MOD_ID }}-${{ steps.meta.outputs.version }}
+          path: |
+            out/
+            import.log
+            build.log
+
+      - name: Publish the release
+        if: inputs.kind != 'build-only'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${{ steps.meta.outputs.tag }}"; version="${{ steps.meta.outputs.version }}"
+          if [ -s mod/.github/release-notes.md ]; then cp mod/.github/release-notes.md notes.md
+          else printf '%s %s, built for Home: Equestria `%s`.\n\nPut `%s.pck` in your mods folder (**Settings → Mods → Open mods folder**) and restart the game.\n' \
+            "$MOD_NAME" "$version" "${{ steps.meta.outputs.game_version }}" "$MOD_ID" > notes.md; fi
+          title="$MOD_NAME $version"
+          flags=(--latest)
+          if [ "${{ inputs.kind }}" = experimental ]; then title="$title (experimental)"; flags=(--prerelease --latest=false); fi
+          gh release create "$tag" -R "${{ github.repository }}" --target "$GITHUB_SHA" \
+            --title "$title" --notes-file notes.md "${flags[@]}" \
+            "out/$MOD_ID.pck" "out/${MOD_ID}_source.zip"
+          echo "Published https://github.com/${{ github.repository }}/releases/tag/$tag"
